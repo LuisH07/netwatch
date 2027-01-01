@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+func TestRootCmd_SilencesCobraNoiseAndHasVersion(t *testing.T) {
+	if !rootCmd.SilenceErrors {
+		t.Error("expected rootCmd.SilenceErrors = true so *exitError does not print 'Error: exit code N'")
+	}
+	if !rootCmd.SilenceUsage {
+		t.Error("expected rootCmd.SilenceUsage = true so operational failures do not dump usage text")
+	}
+	if rootCmd.Version == "" {
+		t.Error("expected rootCmd.Version to be non-empty")
+	}
+}
+
 func TestResolveExitCode(t *testing.T) {
 	tests := []struct {
 		name string

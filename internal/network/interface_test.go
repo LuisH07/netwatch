@@ -102,8 +102,8 @@ func TestGetDefaultInterface_NoIPv4(t *testing.T) {
 	)
 
 	_, err := GetDefaultInterface()
-	if err == nil {
-		t.Fatal("expected error when interface has no IPv4 address, got nil")
+	if !errors.Is(err, ErrNoActiveInterface) {
+		t.Fatalf("expected ErrNoActiveInterface when interface has no IPv4 address, got: %v", err)
 	}
 }
 
@@ -115,8 +115,8 @@ func TestGetDefaultInterface_NoRoutes(t *testing.T) {
 	)
 
 	_, err := GetDefaultInterface()
-	if err == nil {
-		t.Fatal("expected error when no routes are returned, got nil")
+	if !errors.Is(err, ErrNoActiveInterface) {
+		t.Fatalf("expected ErrNoActiveInterface when no routes are returned, got: %v", err)
 	}
 }
 

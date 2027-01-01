@@ -167,10 +167,6 @@ func ping(ctx context.Context, conn pingConn, dst net.Addr) (PingResult, error) 
 
 	// Loop de escuta: descarta pacotes espúrios ou de outros IDs até encontrar o nosso ou o contexto estourar
 	for {
-		if deadline, ok := ctx.Deadline(); ok {
-			_ = conn.SetDeadline(deadline)
-		}
-
 		select {
 		case <-ctx.Done():
 			return PingResult{}, fmt.Errorf("ping cancelado ou expirado: %w", ctx.Err())

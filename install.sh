@@ -17,8 +17,8 @@ fi
 # 2. Decisão: Compilação Local vs Download da Release
 if [ -f "go.mod" ] && command -v go &> /dev/null; then
     log_info "Repositório local detectado com Go instalado. Compilando do código-fonte..."
-    go mod tidy
-    go build -ldflags="-s -w" -o "${BINARY_NAME}" .
+    BUILD_VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+    go build -ldflags="-s -w -X netwatch/cmd.version=${BUILD_VERSION}" -o "${BINARY_NAME}" .
 else
     log_info "Baixando o binário oficial da última release do GitHub..."
     
@@ -41,12 +41,12 @@ log_info "Instalando binário em ${INSTALL_PATH}..."
 
 if [ -w "$(dirname "${INSTALL_PATH}")" ]; then
     mv "${BINARY_NAME}" "${INSTALL_PATH}"
+    chmod +x "${INSTALL_PATH}"
 else
     log_info "Permissões de superusuário necessárias para gravar em /usr/local/bin."
     sudo mv "${BINARY_NAME}" "${INSTALL_PATH}"
+    sudo chmod +x "${INSTALL_PATH}"
 fi
-
-sudo chmod +x "${INSTALL_PATH}"
 
 log_success "NetWatch instalado com sucesso!"
 log_info "Execute '${BINARY_NAME} --help' de qualquer lugar no terminal."

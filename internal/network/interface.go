@@ -34,8 +34,11 @@ type InterfaceInfo struct {
 func GetDefaultInterface() (InterfaceInfo, error) {
 	// Consulta a rota padrão do kernel para o IP de destino genérico (ex: 1.1.1.1)
 	routes, err := netlinkRouteGet(net.ParseIP("1.1.1.1"))
-	if err != nil || len(routes) == 0 {
+	if err != nil {
 		return InterfaceInfo{}, fmt.Errorf("falha ao determinar rota padrão via netlink: %w", err)
+	}
+	if len(routes) == 0 {
+		return InterfaceInfo{}, ErrNoActiveInterface
 	}
 
 	// A primeira rota retornada é a escolhida pelo kernel para o tráfego padrão
@@ -78,7 +81,7 @@ func GetDefaultInterface() (InterfaceInfo, error) {
 	}
 
 	if ipv4 == nil {
-		return InterfaceInfo{}, fmt.Errorf("interface de rota padrão %s não possui endereço IPv4 válido", iface.Name)
+		return InterfaceInfo{}, fmt.Errorf("%w: interface %s não possui endereço IPv4 válido", ErrNoActiveInterface, iface.Name)
 	}
 
 	// Trata segurança para interfaces virtuais sem MAC (ex: tun/tap ou wg sem hardware addr)
