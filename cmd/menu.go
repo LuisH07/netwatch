@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -67,6 +66,22 @@ var (
 				Padding(0, 2)
 )
 
+// signalBars converte a força do sinal Wi-Fi (0-100%) em um indicador visual compacto de 4 barras.
+func signalBars(strength uint8) string {
+	switch {
+	case strength >= 75:
+		return "▂▄▆█"
+	case strength >= 50:
+		return "▂▄▆·"
+	case strength >= 25:
+		return "▂▄··"
+	case strength > 0:
+		return "▂···"
+	default:
+		return "····"
+	}
+}
+
 // newSpinner constrói o spinner reusado por qualquer página que precise indicar uma operação
 // em andamento (scan, connect, disconnect, diagnóstico).
 func newSpinner() spinner.Model {
@@ -79,6 +94,20 @@ func newSpinner() spinner.Model {
 // menuChromeHeight é o número de linhas fixas consumidas por tudo que não é conteúdo da
 // página ativa: cabeçalho, barra de abas, bordas/padding do painel e o rodapé.
 const menuChromeHeight = 12
+
+// panelHorizontalOverhead é a largura consumida pela borda (2) + padding horizontal (4) de panelStyle.
+const panelHorizontalOverhead = 6
+
+// minRefreshFeedback garante que o usuário veja claramente a animação do spinner ao apertar
+// 'r' mesmo quando o D-Bus responde em poucos milissegundos (zerado em testes unitários).
+var minRefreshFeedback = 350 * time.Millisecond
+
+// waitMinDuration aguarda o tempo restante até minDur a partir de start, respeitando o feedback visual.
+func waitMinDuration(start time.Time, minDur time.Duration) {
+	if remaining := minDur - time.Since(start); remaining > 0 {
+		time.Sleep(remaining)
+	}
+}
 
 // page identifica uma das páginas navegáveis da TUI, trocáveis a qualquer momento via
 // Tab/Shift+Tab ou pelos atalhos numéricos 1/2/3.
@@ -133,8 +162,9 @@ type managerReadyMsg struct {
 // compartilhado entre as páginas Status e Wi-Fi (ex.: para o badge "Conectada" na lista de
 // APs), evitando duas fontes de verdade divergentes.
 type currentConnMsg struct {
-	conn wifi.Connection
-	err  error
+	conn   wifi.Connection
+	err    error
+	manual bool
 }
 
 func initManagerCmd() tea.Cmd {
@@ -145,11 +175,19 @@ func initManagerCmd() tea.Cmd {
 }
 
 func fetchCurrentConnCmd(mgr wifi.Manager) tea.Cmd {
+	return fetchCurrentConnWithFeedbackCmd(mgr, false)
+}
+
+func fetchCurrentConnWithFeedbackCmd(mgr wifi.Manager, manual bool) tea.Cmd {
 	return func() tea.Msg {
+		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		conn, err := mgr.Current(ctx)
-		return currentConnMsg{conn: conn, err: err}
+		if manual {
+			waitMinDuration(start, minRefreshFeedback)
+		}
+		return currentConnMsg{conn: conn, err: err, manual: manual}
 	}
 }
 
@@ -176,7 +214,7 @@ type model struct {
 var menuCmd = &cobra.Command{
 	Use:   "menu",
 	Short: "Painel interativo profissional do NetWatch",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		m := model{
 			spinner: newSpinner(),
 			status:  newStatusPageModel(),
@@ -186,13 +224,15 @@ var menuCmd = &cobra.Command{
 
 		p := tea.NewProgram(m, tea.WithAltScreen())
 		if _, err := p.Run(); err != nil {
-			fmt.Printf("Erro ao rodar TUI: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(cmd.ErrOrStderr(), "Erro ao rodar TUI: %v\n", err)
+			return &exitError{code: 2}
 		}
+		return nil
 	},
 }
 
 func init() {
+	menuCmd.Flags().StringVarP(&wifiInterface, "interface", "i", "", "Interface Wi-Fi a utilizar (padrão: melhor adaptador disponível)")
 	rootCmd.AddCommand(menuCmd)
 }
 
@@ -201,8 +241,8 @@ func (m model) Init() tea.Cmd {
 }
 
 // capturingInput reporta se a página ativa está capturando entrada de texto livre (filtro de
-// lista ou campo de senha) — nesse caso, teclas globais (trocar de aba, sair com "q", dígitos)
-// não podem ser interceptadas, senão digitar normalmente ficaria impossível.
+// lista, campo de senha ou diálogo de confirmação) — nesse caso, teclas globais (trocar de
+// aba, sair com "q", dígitos) não podem ser interceptadas.
 func (m model) capturingInput() bool {
 	return m.page == pageWifi && m.wifi.capturingInput()
 }
@@ -212,7 +252,7 @@ func (m model) capturingInput() bool {
 // momento (ex.: trocar de aba durante um scan não deve parar a animação).
 func (m model) isLoading() bool {
 	initialLoad := !m.currentConnLoaded && m.mgrErr == nil
-	return initialLoad || m.status.disconnecting || m.wifi.isLoading() || m.diag.running
+	return initialLoad || m.status.isLoading() || m.wifi.isLoading() || m.diag.running
 }
 
 // onPageEntered dispara a carga automática de uma página ao entrar/trocar para ela: o scan
@@ -259,6 +299,7 @@ func (m *model) dispatchToPage(msg tea.Msg) tea.Cmd {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if keyMsg, ok := msg.(tea.KeyMsg); ok && keyMsg.String() == "ctrl+c" {
+		m.wifi.cancelConnect()
 		return m, tea.Quit
 	}
 
@@ -276,6 +317,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.currentConn = msg.conn
 		m.currentConnErr = msg.err
 		m.currentConnLoaded = true
+		m.status = m.status.handleRefreshed(msg.manual)
+		// Mantém o badge "● Conectada" da lista Wi-Fi sincronizado mesmo se currentConnMsg
+		// chegar depois de wifiScannedMsg.
+		m.wifi = m.wifi.syncCurrentSSID(m.currentConn.SSID)
 
 	case statusDisconnectDoneMsg:
 		m.status, cmd = m.status.handleDisconnectDone(msg)
@@ -293,12 +338,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.Batch(cmd, fetchCurrentConnCmd(m.mgr))
 		}
 
+	case wifiForgotMsg:
+		m.wifi, cmd = m.wifi.Update(msg, m.mgr, m.currentConn.SSID)
+		if msg.err == nil && m.mgr != nil {
+			cmd = tea.Batch(cmd, fetchCurrentConnCmd(m.mgr))
+		}
+
+	case wifiDisconnectDoneMsg:
+		m.wifi, cmd = m.wifi.Update(msg, m.mgr, m.currentConn.SSID)
+		if msg.err == nil && m.mgr != nil {
+			cmd = tea.Batch(cmd, fetchCurrentConnCmd(m.mgr))
+		}
+
 	case diagRanMsg:
 		m.diag, cmd = m.diag.Update(msg)
 
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		contentW := msg.Width - 4
+		panelW := msg.Width - 2
+		if panelW < 20 {
+			panelW = 20
+		}
+		contentW := panelW - panelHorizontalOverhead
+		if contentW < 14 {
+			contentW = 14
+		}
 		contentH := msg.Height - menuChromeHeight
 		if contentH < 3 {
 			contentH = 3
@@ -318,6 +382,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.capturingInput() {
 			switch msg.String() {
 			case "q":
+				m.wifi.cancelConnect()
 				return m, tea.Quit
 			case "tab":
 				m.page = m.page.next()
@@ -383,8 +448,8 @@ func (m model) View() string {
 	}
 
 	panel := panelStyle
-	if m.width > 0 {
-		panel = panel.Width(m.width - 4)
+	if m.width > 2 {
+		panel = panel.Width(m.width - 2)
 	}
 	s.WriteString(panel.Render(content))
 	s.WriteString("\n\n")
@@ -413,19 +478,36 @@ func (m model) footerHints() string {
 			addHint("Enter", "Conectar")
 			addHint("r", "Escanear")
 			addHint("/", "Filtrar")
+			if item, ok := m.wifi.selectedAP(); ok {
+				if item.connected {
+					addHint("d", "Desconectar")
+				}
+				if item.ap.Known {
+					if item.ap.Secured && item.ap.Security != wifi.SecurityEnterprise {
+						addHint("p", "Senha")
+					}
+					addHint("x", "Esquecer")
+				}
+			}
 		case wifiViewPassword:
 			addHint("Enter", "Confirmar")
 			addHint("Esc", "Cancelar")
+		case wifiViewConfirmForget:
+			addHint("y", "Confirmar")
+			addHint("n/Esc", "Cancelar")
 		case wifiViewConnecting:
 			addHint("Esc", "Cancelar")
 		case wifiViewResult:
+			if m.wifi.canRetryWithPassword() {
+				addHint("p", "Nova senha")
+			}
 			addHint("Enter/Esc", "Voltar")
 		}
 	case pageDiag:
 		addHint("r", "Reexecutar")
-		addHint("PgUp/PgDn", "Rolar")
+		addHint("↑/↓/PgUp/PgDn", "Rolar")
 	}
-	addHint("1-3/Tab", "Trocar aba")
+	addHint("1-3/Tab", "Abas")
 	addHint("q", "Sair")
 
 	return strings.Join(parts, helpDescStyle.Render("  •  "))

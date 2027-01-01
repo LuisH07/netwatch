@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"netwatch/internal/network"
@@ -145,5 +147,36 @@ func TestCheckCmd_TCPFailure_Degraded(t *testing.T) {
 	var exitErr *exitError
 	if !errors.As(err, &exitErr) || exitErr.code != 1 {
 		t.Fatalf("expected exitError{code:1} (DEGRADED), got: %v", err)
+	}
+}
+
+
+func TestCheckCmd_JSONOutput(t *testing.T) {
+	withCheckStubs(t, okInterface, okRoute, okPing, okResolve, okTCP)
+
+	origJSON := checkJSON
+	checkJSON = true
+	t.Cleanup(func() { checkJSON = origJSON })
+
+	var buf bytes.Buffer
+	checkCmd.SetOut(&buf)
+	t.Cleanup(func() { checkCmd.SetOut(nil) })
+
+	if err := runCheckCmd(t); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+
+	var parsed checkReportJSON
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("expected valid JSON output, got error %v (raw=%q)", err, buf.String())
+	}
+	if !parsed.Healthy || parsed.Degraded {
+		t.Errorf("expected healthy=true degraded=false, got %+v", parsed)
+	}
+	if parsed.Interface == nil || parsed.Interface.Name != "eth0" {
+		t.Errorf("expected interface eth0 in JSON, got %+v", parsed.Interface)
+	}
+	if parsed.ICMP == nil || !parsed.ICMP.OK {
+		t.Errorf("expected ICMP OK in JSON, got %+v", parsed.ICMP)
 	}
 }

@@ -63,8 +63,8 @@ func TestWifiPage_ScannedMsg_PopulatesListWithConnectedBadge(t *testing.T) {
 	if second.connected {
 		t.Error("expected the other AP to not be marked connected")
 	}
-	if !strings.Contains(second.Title(), "Conhecida") {
-		t.Errorf("expected known-network badge in title, got %q", second.Title())
+	if !strings.Contains(second.Title(), "Salva") {
+		t.Errorf("expected saved-network badge in title, got %q", second.Title())
 	}
 }
 
@@ -90,6 +90,10 @@ func TestWifiPage_RescanKey(t *testing.T) {
 	}
 	if cmd == nil {
 		t.Fatal("expected a scan command")
+	}
+	_ = cmd()
+	if fm.scanCalls != 1 {
+		t.Errorf("expected 'r' to invoke active hardware Scan once, got %d", fm.scanCalls)
 	}
 }
 
@@ -371,5 +375,165 @@ func TestWifiPage_View_RescanningWithExistingItems(t *testing.T) {
 	}
 	if !strings.Contains(view, "Rede1") {
 		t.Errorf("expected the stale list to still be visible while rescanning, got: %q", view)
+	}
+}
+
+
+func TestWifiPage_ConnectKnownSecuredNetwork_ConnectsWithoutPasswordPrompt(t *testing.T) {
+	m := newWifiPageModel()
+	m.list.SetItems(apItemsFromAPs([]wifi.AccessPoint{{SSID: "RedeSalva", Secured: true, Security: wifi.SecurityWPA3, Known: true}}, ""))
+	fm := &fakeManager{}
+
+	updated, cmd := m.Update(tea.KeyMsg(tea.Key{Type: tea.KeyEnter}), fm, "")
+	if updated.sub != wifiViewConnecting {
+		t.Fatalf("expected known secured network to connect immediately without password prompt, got sub=%v", updated.sub)
+	}
+	if cmd == nil {
+		t.Fatal("expected a connect command")
+	}
+	msg, ok := cmd().(wifiConnectResultMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("expected successful wifiConnectResultMsg, got %#v", msg)
+	}
+	if fm.connectCalledPwd != "" {
+		t.Errorf("expected empty password (reuse saved NM profile), got %q", fm.connectCalledPwd)
+	}
+}
+
+func TestWifiPage_KeyP_UpdatesPasswordOfKnownSecuredNetwork(t *testing.T) {
+	m := newWifiPageModel()
+	m.list.SetItems(apItemsFromAPs([]wifi.AccessPoint{{SSID: "RedeSalva", Secured: true, Known: true}}, ""))
+	fm := &fakeManager{}
+
+	updated, cmd := m.Update(keyRune('p'), fm, "")
+	if updated.sub != wifiViewPassword {
+		t.Fatalf("expected 'p' on known secured AP to open password prompt, got sub=%v", updated.sub)
+	}
+	if cmd == nil {
+		t.Fatal("expected textinput.Blink command")
+	}
+	if !strings.Contains(updated.View(nil, ""), "Atualizar senha") {
+		t.Errorf("expected password update prompt label, got: %q", updated.View(nil, ""))
+	}
+}
+
+func TestWifiPage_ResultFailure_KeyPRetriesWithNewPassword(t *testing.T) {
+	m := newWifiPageModel()
+	m.sub = wifiViewResult
+	m.connectOK = false
+	m.targetSSID = "RedeSalva"
+	m.targetSecured = true
+	m.targetKnown = true
+	m.connectErr = errors.New("auth failed")
+	fm := &fakeManager{}
+
+	if !m.canRetryWithPassword() {
+		t.Fatal("expected canRetryWithPassword = true on secured failure")
+	}
+	updated, cmd := m.Update(keyRune('p'), fm, "")
+	if updated.sub != wifiViewPassword {
+		t.Fatalf("expected 'p' from failed result to open password prompt, got sub=%v", updated.sub)
+	}
+	if cmd == nil {
+		t.Fatal("expected textinput.Blink command")
+	}
+}
+
+func TestWifiPage_ForgetFlow_ConfirmAndCancel(t *testing.T) {
+	m := newWifiPageModel()
+	m.list.SetItems(apItemsFromAPs([]wifi.AccessPoint{{SSID: "RedeSalva", Secured: true, Known: true}}, ""))
+	fm := &fakeManager{}
+
+	// 'x' abre diálogo de confirmação.
+	updated, _ := m.Update(keyRune('x'), fm, "")
+	if updated.sub != wifiViewConfirmForget {
+		t.Fatalf("expected wifiViewConfirmForget after 'x', got %v", updated.sub)
+	}
+	if !updated.capturingInput() {
+		t.Error("expected capturingInput = true during forget confirmation")
+	}
+
+	// 'n' cancela de volta para a lista.
+	canceled, cmd := updated.Update(keyRune('n'), fm, "")
+	if canceled.sub != wifiViewList || cmd != nil {
+		t.Fatalf("expected 'n' to cancel back to list with nil cmd, got sub=%v cmd=%v", canceled.sub, cmd)
+	}
+
+	// 'x' seguido de 'y' executa Forget().
+	updated, _ = canceled.Update(keyRune('x'), fm, "")
+	confirmed, cmd := updated.Update(keyRune('y'), fm, "")
+	if !confirmed.forgetting || cmd == nil {
+		t.Fatal("expected 'y' to dispatch forgetCmd")
+	}
+	msg, ok := cmd().(wifiForgotMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("expected successful wifiForgotMsg, got %#v", msg)
+	}
+	if fm.forgetCalledSSID != "RedeSalva" {
+		t.Errorf("forgetCalledSSID = %q, want RedeSalva", fm.forgetCalledSSID)
+	}
+
+	afterForgot, rescanCmd := confirmed.Update(msg, fm, "")
+	if afterForgot.forgetting || !afterForgot.scanning || rescanCmd == nil {
+		t.Error("expected wifiForgotMsg to clear forgetting and trigger a list refresh")
+	}
+}
+
+func TestWifiPage_ConnectEnterpriseUnknown_ShowsUnsupportedResult(t *testing.T) {
+	m := newWifiPageModel()
+	m.list.SetItems(apItemsFromAPs([]wifi.AccessPoint{{SSID: "eduroam", Secured: true, Security: wifi.SecurityEnterprise}}, ""))
+	fm := &fakeManager{}
+
+	updated, cmd := m.Update(tea.KeyMsg(tea.Key{Type: tea.KeyEnter}), fm, "")
+	if updated.sub != wifiViewResult || updated.connectOK {
+		t.Fatalf("expected immediate error result for unknown 802.1X network, got sub=%v ok=%v", updated.sub, updated.connectOK)
+	}
+	if !errors.Is(updated.connectErr, wifi.ErrEnterpriseNotSupported) {
+		t.Errorf("expected ErrEnterpriseNotSupported, got %v", updated.connectErr)
+	}
+	if cmd != nil {
+		t.Error("expected no connect command for unsupported unknown 802.1X network")
+	}
+}
+
+func TestWifiPage_ConnectedAPIsPinnedToTop(t *testing.T) {
+	items := apItemsFromAPs([]wifi.AccessPoint{
+		{SSID: "Forte", Strength: 95},
+		{SSID: "Conectada", Strength: 40},
+	}, "Conectada")
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(items))
+	}
+	if first := items[0].(apItem); first.ap.SSID != "Conectada" || !first.connected {
+		t.Errorf("expected connected AP pinned at index 0, got %+v", first)
+	}
+}
+
+
+func TestWifiPage_ManualRescanShowsUpdatedNotice(t *testing.T) {
+	m := newWifiPageModel()
+	m.scanning = true
+	updated, _ := m.Update(wifiScannedMsg{aps: []wifi.AccessPoint{{SSID: "Rede1"}}, manual: true}, nil, "")
+	if !strings.Contains(updated.actionNotice, "Lista atualizada às") {
+		t.Errorf("expected manual rescan notice with timestamp, got %q", updated.actionNotice)
+	}
+}
+
+func TestWifiPage_DisconnectKeyOnConnectedAP(t *testing.T) {
+	m := newWifiPageModel()
+	m.list.SetItems(apItemsFromAPs([]wifi.AccessPoint{{SSID: "RedeAtual"}}, "RedeAtual"))
+	fm := &fakeManager{}
+
+	updated, cmd := m.Update(keyRune('d'), fm, "RedeAtual")
+	if !updated.disconnecting || cmd == nil {
+		t.Fatal("expected 'd' on connected AP to start disconnecting")
+	}
+	msg, ok := cmd().(wifiDisconnectDoneMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("expected successful wifiDisconnectDoneMsg, got %#v", msg)
+	}
+	final, _ := updated.Update(msg, fm, "")
+	if final.disconnecting || !strings.Contains(final.actionNotice, "Desconectado") {
+		t.Errorf("expected disconnected notice after wifiDisconnectDoneMsg, got disconnecting=%v notice=%q", final.disconnecting, final.actionNotice)
 	}
 }

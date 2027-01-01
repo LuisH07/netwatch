@@ -10,6 +10,11 @@ import (
 	"netwatch/internal/wifi"
 )
 
+func init() {
+	// Zera o atraso mínimo visual de refresh em testes para manter a suíte instantânea.
+	minRefreshFeedback = 0
+}
+
 // buildModel replica a construção de model feita em menuCmd.Run, sem iniciar um tea.Program.
 func buildModel() model {
 	return model{
@@ -257,6 +262,47 @@ func TestModel_View_NoPanicAndShowsTabs(t *testing.T) {
 	for _, want := range []string{"NETWATCH", "Status", "Wi-Fi", "Diagnóstico"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected view to contain %q", want)
+		}
+	}
+}
+
+
+func TestModel_Update_CurrentConnSyncsWifiListBadge(t *testing.T) {
+	m := buildModel()
+	m.mgr = &fakeManager{}
+
+	// Scan chega antes de currentConnMsg.
+	updated, _ := m.Update(wifiScannedMsg{aps: []wifi.AccessPoint{
+		{SSID: "Outra", Strength: 90},
+		{SSID: "Ativa", Strength: 70},
+	}})
+	mm := updated.(model)
+	if first := mm.wifi.list.Items()[0].(apItem); first.connected {
+		t.Fatal("setup failed: no AP should be marked connected yet")
+	}
+
+	// currentConnMsg chega depois — deve marcar e fixar "Ativa" no topo.
+	updated, _ = mm.Update(currentConnMsg{conn: wifi.Connection{SSID: "Ativa"}})
+	mm = updated.(model)
+	first := mm.wifi.list.Items()[0].(apItem)
+	if first.ap.SSID != "Ativa" || !first.connected {
+		t.Errorf("expected Ativa to be pinned and marked connected after currentConnMsg, got %+v", first)
+	}
+}
+
+func TestModel_Update_GlobalKeysGatedDuringForgetConfirmation(t *testing.T) {
+	m := buildModel()
+	m.page = pageWifi
+	m.wifi.sub = wifiViewConfirmForget
+
+	updated, cmd := m.Update(keyRune('q'))
+	mm := updated.(model)
+	if mm.page != pageWifi {
+		t.Error("expected 'q' during forget confirmation not to switch pages")
+	}
+	if cmd != nil {
+		if _, isQuit := cmd().(tea.QuitMsg); isQuit {
+			t.Error("expected 'q' during forget confirmation not to quit")
 		}
 	}
 }

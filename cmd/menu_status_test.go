@@ -119,3 +119,51 @@ func TestStatusPage_View_Disconnecting(t *testing.T) {
 		t.Errorf("expected a disconnecting indicator, got: %q", view)
 	}
 }
+
+
+func TestStatusPage_View_ShowsRichConnectionMetadata(t *testing.T) {
+	m := newStatusPageModel()
+	view := m.View(wifi.Connection{
+		SSID:      "Rede5G",
+		BSSID:     "11:22:33:44:55:66",
+		Interface: "wlan0",
+		Strength:  84,
+		Frequency: 5180,
+	}, nil, nil, "")
+	for _, want := range []string{"Rede5G", "84%", "5 GHz", "11:22:33:44:55:66", "wlan0"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected status view to contain %q, got: %q", want, view)
+		}
+	}
+}
+
+
+func TestStatusPage_RefreshKeyShowsLoadingAndTimestamp(t *testing.T) {
+	m := newStatusPageModel()
+	fm := &fakeManager{currentResult: wifi.Connection{SSID: "RedeAtual", Interface: "wlan0"}}
+
+	updated, cmd := m.Update(keyRune('r'), fm, wifi.Connection{SSID: "RedeAtual"})
+	if !updated.refreshing || !updated.isLoading() {
+		t.Fatal("expected 'r' on Status page to set refreshing=true")
+	}
+	if cmd == nil {
+		t.Fatal("expected a refresh command")
+	}
+	loadingView := updated.View(wifi.Connection{SSID: "RedeAtual", Interface: "wlan0"}, nil, nil, "<spinner>")
+	if !strings.Contains(loadingView, "<spinner>") || !strings.Contains(loadingView, "Atualizando status") {
+		t.Errorf("expected loading indicator while refreshing status, got: %q", loadingView)
+	}
+
+	msg, ok := cmd().(currentConnMsg)
+	if !ok || !msg.manual {
+		t.Fatalf("expected manual currentConnMsg, got %#v", msg)
+	}
+	done := updated.handleRefreshed(msg.manual)
+	if done.refreshing {
+		t.Error("expected refreshing=false after handleRefreshed")
+	}
+	doneView := done.View(msg.conn, nil, nil, "")
+	if !strings.Contains(doneView, "Atualizado às") {
+		t.Errorf("expected timestamp confirmation after manual refresh, got: %q", doneView)
+	}
+}

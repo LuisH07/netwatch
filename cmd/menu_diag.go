@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
@@ -10,20 +11,27 @@ import (
 // diagPageModel é a página "Diagnóstico": roda o mesmo cálculo usado por `netwatch check` e
 // renderiza o mesmo relatório colorizado, num viewport rolável.
 type diagPageModel struct {
-	loaded   bool
-	running  bool
-	viewport viewport.Model
-	lastOut  string
+	loaded        bool
+	running       bool
+	lastRefreshed time.Time
+	viewport      viewport.Model
+	lastOut       string
 }
 
 // diagRanMsg carrega o resultado (já calculado) de uma execução do diagnóstico.
 type diagRanMsg struct {
 	report checkReport
+	manual bool
 }
 
-func runDiagCmd() tea.Cmd {
+func runDiagCmd(manual bool) tea.Cmd {
 	return func() tea.Msg {
-		return diagRanMsg{report: runDiagnostics()}
+		start := time.Now()
+		report := runDiagnostics()
+		if manual {
+			waitMinDuration(start, minRefreshFeedback)
+		}
+		return diagRanMsg{report: report, manual: manual}
 	}
 }
 
@@ -46,13 +54,16 @@ func (m diagPageModel) onEnter() (diagPageModel, tea.Cmd) {
 	}
 	m.loaded = true
 	m.running = true
-	return m, runDiagCmd()
+	return m, runDiagCmd(false)
 }
 
 func (m diagPageModel) Update(msg tea.Msg) (diagPageModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case diagRanMsg:
 		m.running = false
+		if msg.manual {
+			m.lastRefreshed = time.Now()
+		}
 		m.lastOut = renderCheckReport(msg.report)
 		m.viewport.SetContent(m.lastOut)
 		m.viewport.GotoTop()
@@ -65,8 +76,8 @@ func (m diagPageModel) Update(msg tea.Msg) (diagPageModel, tea.Cmd) {
 				return m, nil
 			}
 			m.running = true
-			return m, runDiagCmd()
-		case "pgup", "pgdown":
+			return m, runDiagCmd(true)
+		case "up", "down", "k", "j", "pgup", "pgdown":
 			var cmd tea.Cmd
 			m.viewport, cmd = m.viewport.Update(msg)
 			return m, cmd
@@ -82,7 +93,9 @@ func (m diagPageModel) View(spinnerView string) string {
 	var b strings.Builder
 	if m.running {
 		b.WriteString(spinnerView)
-		b.WriteString(" Reexecutando...\n\n")
+		b.WriteString(" Reexecutando diagnóstico...\n\n")
+	} else if !m.lastRefreshed.IsZero() {
+		b.WriteString(checkOKMark + " " + helpDescStyle.Render("Atualizado às "+m.lastRefreshed.Format("15:04:05")) + "\n\n")
 	}
 	b.WriteString(m.viewport.View())
 	return b.String()

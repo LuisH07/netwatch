@@ -71,3 +71,20 @@ func TestDiagPage_View_RunningWithNoPriorOutput(t *testing.T) {
 		t.Errorf("expected a running indicator, got: %q", view)
 	}
 }
+
+
+func TestDiagPage_ScrollsWithArrowsAndVimKeys(t *testing.T) {
+	m := newDiagPageModel()
+	m = m.resize(80, 3)
+	m.lastOut = "line1\nline2\nline3\nline4\nline5\nline6\nline7\n"
+	m.viewport.SetContent(m.lastOut)
+
+	m, _ = m.Update(keyRune('j'))
+	if m.viewport.YOffset == 0 {
+		t.Error("expected 'j' to scroll diagnostic viewport down")
+	}
+	m, _ = m.Update(keyRune('k'))
+	if m.viewport.YOffset != 0 {
+		t.Errorf("expected 'k' to scroll back to top, got YOffset=%d", m.viewport.YOffset)
+	}
+}

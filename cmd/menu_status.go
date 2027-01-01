@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -10,8 +11,10 @@ import (
 	"netwatch/internal/wifi"
 )
 
-// statusPageModel é a página "Status": mostra a conexão Wi-Fi atual e permite desconectar.
+// statusPageModel é a página "Status": mostra a conexão Wi-Fi atual e permite atualizar/desconectar.
 type statusPageModel struct {
+	refreshing    bool
+	lastRefreshed time.Time
 	disconnecting bool
 	disconnectErr error
 }
@@ -31,7 +34,19 @@ func disconnectCmd(mgr wifi.Manager) tea.Cmd {
 	}
 }
 
+func (m statusPageModel) isLoading() bool {
+	return m.refreshing || m.disconnecting
+}
+
 func (m statusPageModel) resize(width, height int) statusPageModel {
+	return m
+}
+
+func (m statusPageModel) handleRefreshed(manual bool) statusPageModel {
+	m.refreshing = false
+	if manual {
+		m.lastRefreshed = time.Now()
+	}
 	return m
 }
 
@@ -50,10 +65,12 @@ func (m statusPageModel) Update(msg tea.Msg, mgr wifi.Manager, conn wifi.Connect
 	}
 	switch keyMsg.String() {
 	case "r":
-		if mgr == nil {
+		if mgr == nil || m.refreshing || m.disconnecting {
 			return m, nil
 		}
-		return m, fetchCurrentConnCmd(mgr)
+		m.refreshing = true
+		m.disconnectErr = nil
+		return m, fetchCurrentConnWithFeedbackCmd(mgr, true)
 	case "d":
 		if mgr == nil || m.disconnecting || conn.SSID == "" {
 			return m, nil
@@ -79,22 +96,44 @@ func (m statusPageModel) View(conn wifi.Connection, connErr error, mgrErr error,
 		return b.String()
 	}
 
+	if m.refreshing {
+		b.WriteString(spinnerView)
+		b.WriteString(" Atualizando status...\n\n")
+	}
+
 	switch {
 	case connErr != nil && errors.Is(connErr, wifi.ErrNoActiveConnection):
 		b.WriteString(helpDescStyle.Render("Nenhuma rede Wi-Fi ativa no momento."))
 	case connErr != nil:
 		b.WriteString(checkErrText.Render("Erro ao consultar conexão: " + connErr.Error()))
 	case conn.SSID == "":
-		b.WriteString(spinnerView)
-		b.WriteString(" Carregando status da conexão...")
+		if !m.refreshing {
+			b.WriteString(spinnerView)
+			b.WriteString(" Carregando status da conexão...")
+		}
 	default:
 		b.WriteString(formatCheckLine(true, "Rede", conn.SSID))
+		if conn.Strength > 0 {
+			sig := fmt.Sprintf("%s %d%%", signalBars(conn.Strength), conn.Strength)
+			if band := conn.Band(); band != "" {
+				sig += checkDetail.Render("   " + band)
+			}
+			b.WriteString(formatCheckLine(true, "Sinal", sig))
+		}
 		ip := "-"
 		if conn.IPv4 != nil {
 			ip = conn.IPv4.String()
 		}
 		b.WriteString(formatCheckLine(true, "Interface", conn.Interface))
 		b.WriteString(formatCheckLine(true, "Endereço IPv4", ip))
+		if conn.BSSID != "" {
+			b.WriteString(formatCheckLine(true, "BSSID", checkDetail.Render(conn.BSSID)))
+		}
+	}
+
+	if !m.refreshing && !m.lastRefreshed.IsZero() {
+		b.WriteString("\n")
+		b.WriteString(checkOKMark + " " + helpDescStyle.Render("Atualizado às "+m.lastRefreshed.Format("15:04:05")))
 	}
 
 	if m.disconnectErr != nil {

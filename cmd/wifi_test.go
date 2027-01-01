@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"netwatch/internal/wifi"
 	"testing"
 )
@@ -12,19 +15,31 @@ type fakeManager struct {
 	currentErr       error
 	listResult       []wifi.AccessPoint
 	listErr          error
+	scanErr          error
+	scanCalls        int
 	connectErr       error
 	connectCalledPwd string
 	disconnectErr    error
+	forgetErr        error
+	forgetCalledSSID string
 }
 
 func (f *fakeManager) List(context.Context) ([]wifi.AccessPoint, error) {
 	return f.listResult, f.listErr
+}
+func (f *fakeManager) Scan(context.Context) error {
+	f.scanCalls++
+	return f.scanErr
 }
 func (f *fakeManager) Connect(_ context.Context, ssid, password string) error {
 	f.connectCalledPwd = password
 	return f.connectErr
 }
 func (f *fakeManager) Disconnect(context.Context) error { return f.disconnectErr }
+func (f *fakeManager) Forget(_ context.Context, ssid string) error {
+	f.forgetCalledSSID = ssid
+	return f.forgetErr
+}
 func (f *fakeManager) Current(context.Context) (wifi.Connection, error) {
 	return f.currentResult, f.currentErr
 }
@@ -201,5 +216,114 @@ func TestWifiDisconnectCmd_Fails(t *testing.T) {
 	var exitErr *exitError
 	if !errors.As(err, &exitErr) || exitErr.code != 1 {
 		t.Fatalf("expected exitError{code:1}, got: %v", err)
+	}
+}
+
+
+func TestWifiConnectCmd_KnownSecuredNetwork_SkipsPasswordPrompt(t *testing.T) {
+	mgr := &fakeManager{listResult: []wifi.AccessPoint{{SSID: "RedeSalva", Secured: true, Known: true}}}
+	withManager(t, mgr, nil)
+	origForce := wifiConnectForcePassword
+	wifiConnectForcePassword = false
+	t.Cleanup(func() { wifiConnectForcePassword = origForce })
+
+	// Se readPassword for chamado por engano, o teste falha imediatamente.
+	origRead := readPassword
+	readPassword = func() (string, error) {
+		t.Fatal("readPassword should NOT be called for a known saved network")
+		return "", nil
+	}
+	t.Cleanup(func() { readPassword = origRead })
+
+	if err := wifiConnectCmd.RunE(wifiConnectCmd, []string{"RedeSalva"}); err != nil {
+		t.Fatalf("expected nil error connecting to known network, got: %v", err)
+	}
+	if mgr.connectCalledPwd != "" {
+		t.Errorf("expected empty password (saved NM profile), got %q", mgr.connectCalledPwd)
+	}
+}
+
+func TestWifiConnectCmd_KnownSecuredNetwork_ForcePasswordFlagPrompts(t *testing.T) {
+	mgr := &fakeManager{listResult: []wifi.AccessPoint{{SSID: "RedeSalva", Secured: true, Known: true}}}
+	withManager(t, mgr, nil)
+	withReadPassword(t, "nova-senha", nil)
+
+	origForce := wifiConnectForcePassword
+	wifiConnectForcePassword = true
+	t.Cleanup(func() { wifiConnectForcePassword = origForce })
+
+	if err := wifiConnectCmd.RunE(wifiConnectCmd, []string{"RedeSalva"}); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+	if mgr.connectCalledPwd != "nova-senha" {
+		t.Errorf("expected new password to be passed to Connect, got %q", mgr.connectCalledPwd)
+	}
+}
+
+func TestWifiListCmd_RescanInvokesScan(t *testing.T) {
+	mgr := &fakeManager{listResult: []wifi.AccessPoint{{SSID: "Rede1", Strength: 80, Frequency: 5180, Security: wifi.SecurityWPA3}}}
+	withManager(t, mgr, nil)
+
+	origRescan := wifiListRescan
+	wifiListRescan = true
+	t.Cleanup(func() { wifiListRescan = origRescan })
+
+	if err := wifiListCmd.RunE(wifiListCmd, nil); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+	if mgr.scanCalls != 1 {
+		t.Errorf("expected Scan to be called once with --rescan, got %d", mgr.scanCalls)
+	}
+}
+
+func TestWifiForgetCmd_SuccessAndFailure(t *testing.T) {
+	mgr := &fakeManager{}
+	withManager(t, mgr, nil)
+
+	if err := wifiForgetCmd.RunE(wifiForgetCmd, []string{"RedeSalva"}); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+	if mgr.forgetCalledSSID != "RedeSalva" {
+		t.Errorf("forgetCalledSSID = %q, want RedeSalva", mgr.forgetCalledSSID)
+	}
+
+	withManager(t, &fakeManager{forgetErr: wifi.ErrProfileNotFound}, nil)
+	err := wifiForgetCmd.RunE(wifiForgetCmd, []string{"Inexistente"})
+	var exitErr *exitError
+	if !errors.As(err, &exitErr) || exitErr.code != 1 {
+		t.Fatalf("expected exitError{code:1}, got: %v", err)
+	}
+}
+
+
+func TestWifiCmd_JSONOutput(t *testing.T) {
+	mgr := &fakeManager{currentResult: wifi.Connection{
+		SSID:      "Casa5G",
+		BSSID:     "AA:BB:CC:DD:EE:FF",
+		Interface: "wlan0",
+		IPv4:      net.ParseIP("192.168.1.42"),
+		Strength:  88,
+		Frequency: 5180,
+	}}
+	withManager(t, mgr, nil)
+
+	origJSON := wifiJSON
+	wifiJSON = true
+	t.Cleanup(func() { wifiJSON = origJSON })
+
+	var buf bytes.Buffer
+	wifiCmd.SetOut(&buf)
+	t.Cleanup(func() { wifiCmd.SetOut(nil) })
+
+	if err := wifiCmd.RunE(wifiCmd, nil); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+
+	var parsed wifiStatusJSON
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("expected valid JSON output, got error %v (raw=%q)", err, buf.String())
+	}
+	if !parsed.Connected || parsed.SSID != "Casa5G" || parsed.Band != "5 GHz" || parsed.IPv4 != "192.168.1.42" {
+		t.Errorf("unexpected JSON payload: %+v", parsed)
 	}
 }
